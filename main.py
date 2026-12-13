@@ -131,10 +131,10 @@ def format_output(path: list[int]) -> bytes:
 
 def main() -> int:
     """標準入力から路線網を読み込み、最長経路を標準出力へ書き出す。"""
-    raw_input = sys.stdin.buffer.read().decode("utf-8-sig")
     try:
+        raw_input = sys.stdin.buffer.read().decode("utf-8-sig")
         edges = parse_edges(raw_input)
-    except ValueError as exc:
+    except (UnicodeDecodeError, ValueError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
