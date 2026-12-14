@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import random
 import subprocess
 import sys
 import unittest
@@ -57,6 +58,106 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> float:
         total_distance += weights.pop()
 
     return total_distance
+
+
+def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
+    """最適化後の検証用基準として残す、素朴な再帰 DFS（Step 1〜2 のベースライン実装）。"""
+    # 本番の build_graph に前処理や縮約が入っても影響を受けないよう、edges から自前で構築する
+    graph: dict[int, list[tuple[int, float, int]]] = {}
+    for edge_id, (start_id, end_id, distance) in enumerate(edges):
+        graph.setdefault(start_id, []).append((end_id, distance, edge_id))
+        graph.setdefault(end_id, []).append((start_id, distance, edge_id))
+
+    if not graph:
+        return 0.0, []
+
+    best_distance = -1.0
+    best_path: list[int] = []
+
+    def update_best(candidate_distance: float, candidate_path: list[int]) -> None:
+        nonlocal best_distance, best_path
+        if best_distance >= 0.0 and math.isclose(
+            candidate_distance, best_distance, rel_tol=REL_TOL, abs_tol=ABS_TOL
+        ):
+            return
+        if candidate_distance > best_distance:
+            best_distance = candidate_distance
+            best_path = list(candidate_path)
+
+    def dfs(
+        start_node: int,
+        current_node: int,
+        current_distance: float,
+        path: list[int],
+        visited: set[int],
+        used_edges: set[int],
+    ) -> None:
+        for next_node, weight, edge_id in graph[current_node]:
+            if edge_id in used_edges:
+                continue
+
+            if next_node == start_node:
+                update_best(current_distance + weight, path + [start_node])
+                continue
+
+            if next_node in visited:
+                continue
+
+            next_distance = current_distance + weight
+            path.append(next_node)
+            visited.add(next_node)
+            used_edges.add(edge_id)
+
+            update_best(next_distance, path)
+            dfs(start_node, next_node, next_distance, path, visited, used_edges)
+
+            used_edges.remove(edge_id)
+            visited.remove(next_node)
+            path.pop()
+
+    for start_node in sorted(graph):
+        dfs(start_node, start_node, 0.0, [start_node], {start_node}, set())
+
+    return best_distance, best_path
+
+
+def generate_random_edges(
+    rng: random.Random,
+    min_nodes: int = 2,
+    max_nodes: int = 7,
+) -> list[main.Edge]:
+    """比較テスト用の小規模ランダムグラフを生成する（距離0・多重辺・非連結を含む）。"""
+    node_count = rng.randint(min_nodes, max_nodes)
+    nodes = sorted(rng.sample(range(1, 100), node_count))
+
+    def random_weight() -> float:
+        kind = rng.random()
+        if kind < 0.15:
+            return 0.0
+        if kind < 0.50:
+            return float(rng.randint(1, 5))
+        return round(rng.uniform(0.1, 20.0), 2)
+
+    # 約25%の確率で2つの非連結成分に分け、連結・非連結の両方を検証する
+    if node_count >= 4 and rng.random() < 0.25:
+        split_index = rng.randint(2, node_count - 2)
+        groups = [nodes[:split_index], nodes[split_index:]]
+    else:
+        groups = [nodes]
+
+    edges: list[main.Edge] = []
+    for group in groups:
+        for node in group:
+            other = rng.choice([candidate for candidate in group if candidate != node])
+            edges.append((node, other, random_weight()))
+
+        # 素朴な DFS の実行時間を抑えつつ、疎〜密・多重辺を幅広く生成する
+        max_extra_edges = min(10, max(1, (len(group) * (len(group) - 1)) // 2))
+        for _ in range(rng.randint(0, max_extra_edges)):
+            u, v = rng.sample(group, 2)
+            edges.append((u, v, random_weight()))
+
+    return edges
 
 
 def run_cli(input_bytes: bytes, timeout: float = 5.0) -> subprocess.CompletedProcess[bytes]:
@@ -200,6 +301,15 @@ class TestLongestPath(unittest.TestCase):
         self.assertEqual(distance, 0.0)
         self.assertEqual(path, [])
         self.assertEqual(validate_path([], path), 0.0)
+
+    def test_random_small_graphs_match_naive_dfs(self) -> None:
+        # 固定シードの小規模ランダムグラフで、本番実装と素朴な DFS の最長距離一致を検証する
+        rng = random.Random(42)
+        for case_index in range(40):
+            edges = generate_random_edges(rng, min_nodes=2, max_nodes=7)
+            with self.subTest(case_index=case_index, edges=edges):
+                expected_distance, _ = naive_find_longest_path(edges)
+                self.assert_valid_longest_path(edges, expected_distance)
 
 
 class TestCLI(unittest.TestCase):
