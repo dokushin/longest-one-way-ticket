@@ -7,6 +7,8 @@ from collections.abc import Iterator
 Edge = tuple[int, int, float]
 # 各駅の隣接リスト要素: (接続先の駅ID, 距離, 辺ID)
 Graph = dict[int, list[tuple[int, float, int]]]
+# 単純グラフ化した隣接リスト要素: (接続先の駅ID, 最大距離)
+SimpleGraph = dict[int, list[tuple[int, float]]]
 
 
 def parse_edges(text: str) -> list[Edge]:
@@ -65,25 +67,8 @@ def build_graph(edges: list[Edge]) -> Graph:
     return graph
 
 
-def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
-    """単純グラフ化・O(1) 上界枝刈り付きの反復版深さ優先探索（DFS）で最長経路を求める。"""
-    if not graph:
-        return 0.0, []
-
-    best_distance = -1.0
-    best_path: list[int] = []
-
-    def update_best(candidate_distance: float, candidate_path: list[int]) -> None:
-        nonlocal best_distance, best_path
-        # 加算順による微小な浮動小数点誤差を同点とみなし、最初に見つけた経路を維持する
-        if best_distance >= 0.0 and math.isclose(
-            candidate_distance, best_distance, rel_tol=1e-9, abs_tol=1e-12
-        ):
-            return
-        if candidate_distance > best_distance:
-            best_distance = candidate_distance
-            best_path = list(candidate_path)
-
+def _simplify_graph(graph: Graph) -> tuple[SimpleGraph, list[tuple[float, list[int]]]]:
+    """多重辺を最大距離1本に整理した単純グラフと、2駅往復閉路の候補リストを返す。"""
     # 無向グラフでは各辺が双方向に登録されているため、node < neighbor の片側だけ集計する
     pair_top_two: dict[tuple[int, int], tuple[float, float]] = {}
     for node in sorted(graph):
@@ -97,15 +82,13 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
             elif weight > top2:
                 pair_top_two[pair] = (top1, weight)
 
-    if not pair_top_two:
-        return 0.0, []
-
     # 3駅以上の経路・非閉路では同じ2駅間を最大1回しか通らないため、最大重み1本だけ残す
-    simple_graph: dict[int, list[tuple[int, float]]] = {}
+    simple_graph: SimpleGraph = {}
+    two_station_cycles: list[tuple[float, list[int]]] = []
     for (u, v), (top1, top2) in sorted(pair_top_two.items()):
-        # 2駅往復の閉路（u -> v -> u）は多重辺の上位2本で決まるため、探索前に評価する
+        # 2駅往復の閉路（u -> v -> u）は多重辺の上位2本で決まるため、探索前に候補として集める
         if top2 >= 0.0:
-            update_best(top1 + top2, [u, v, u])
+            two_station_cycles.append((top1 + top2, [u, v, u]))
         simple_graph.setdefault(u, []).append((v, top1))
         simple_graph.setdefault(v, []).append((u, top1))
 
@@ -113,16 +96,15 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
     for neighbors in simple_graph.values():
         neighbors.sort(key=lambda neighbor: (-neighbor[1], neighbor[0]))
 
-    # 各辺は両端の2駅に1回ずつ接するため、各駅の残り使用可能重みの半分を合計すると残り距離の上界になる
-    half_max_edge: dict[int, float] = {}
-    half_top2: dict[int, float] = {}
-    for node, neighbors in simple_graph.items():
-        first_weight = neighbors[0][1]
-        second_weight = neighbors[1][1] if len(neighbors) >= 2 else 0.0
-        half_max_edge[node] = 0.5 * first_weight
-        half_top2[node] = 0.5 * (first_weight + second_weight)
+    return simple_graph, two_station_cycles
 
-    # 非連結グラフで無関係な成分の上界を含めないよう、連結成分ごとに half_top2 の合計を求める
+
+def _compute_component_bounds(
+    simple_graph: SimpleGraph,
+    half_top2: dict[int, float],
+) -> tuple[dict[int, int], list[float]]:
+    """連結成分ごとのID割り当てと、成分内の上界合計（half_top2 の総和）を求める。"""
+    # 非連結グラフで無関係な成分の上界を含めないよう、連結成分ごとに集計する
     component_id: dict[int, int] = {}
     component_bound: list[float] = []
     for node in simple_graph:
@@ -140,6 +122,45 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
                     component_id[neighbor] = component_index
                     stack.append(neighbor)
         component_bound.append(total_bound)
+    return component_id, component_bound
+
+
+def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
+    """単純グラフ化・O(1) 上界枝刈り付きの反復版深さ優先探索（DFS）で最長経路を求める。"""
+    if not graph:
+        return 0.0, []
+
+    simple_graph, two_station_cycles = _simplify_graph(graph)
+    if not simple_graph:
+        return 0.0, []
+
+    best_distance = -1.0
+    best_path: list[int] = []
+
+    def update_best(candidate_distance: float, candidate_path: list[int]) -> None:
+        nonlocal best_distance, best_path
+        # 加算順による微小な浮動小数点誤差を同点とみなし、最初に見つけた経路を維持する
+        if best_distance >= 0.0 and math.isclose(
+            candidate_distance, best_distance, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            return
+        if candidate_distance > best_distance:
+            best_distance = candidate_distance
+            best_path = list(candidate_path)
+
+    for cycle_distance, cycle_path in two_station_cycles:
+        update_best(cycle_distance, cycle_path)
+
+    # 各辺は両端の2駅に1回ずつ接するため、各駅の残り使用可能重みの半分を合計すると残り距離の上界になる
+    half_max_edge: dict[int, float] = {}
+    half_top2: dict[int, float] = {}
+    for node, neighbors in simple_graph.items():
+        first_weight = neighbors[0][1]
+        second_weight = neighbors[1][1] if len(neighbors) >= 2 else 0.0
+        half_max_edge[node] = 0.5 * first_weight
+        half_top2[node] = 0.5 * (first_weight + second_weight)
+
+    component_id, component_bound = _compute_component_bounds(simple_graph, half_top2)
 
     for start_node in sorted(simple_graph):
         component_total_bound = component_bound[component_id[start_node]]
