@@ -65,7 +65,7 @@ def build_graph(edges: list[Edge]) -> Graph:
 
 
 def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
-    """多重辺を事前整理した単純グラフ上の深さ優先探索（DFS）で最長経路を求める。"""
+    """単純グラフ化と O(1) 上界枝刈り付きの深さ優先探索（DFS）で最長経路を求める。"""
     if not graph:
         return 0.0, []
 
@@ -108,18 +108,65 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
         simple_graph.setdefault(u, []).append((v, top1))
         simple_graph.setdefault(v, []).append((u, top1))
 
+    # 長い辺から優先して試すことで序盤に大きな best_distance を見つけ、枝刈りを効きやすくする
+    for neighbors in simple_graph.values():
+        neighbors.sort(key=lambda neighbor: (-neighbor[1], neighbor[0]))
+
+    # 各辺は両端の2駅に1回ずつ接するため、各駅の残り使用可能重みの半分を合計すると残り距離の上界になる
+    half_max_edge: dict[int, float] = {}
+    half_top2: dict[int, float] = {}
+    for node, neighbors in simple_graph.items():
+        first_weight = neighbors[0][1]
+        second_weight = neighbors[1][1] if len(neighbors) >= 2 else 0.0
+        half_max_edge[node] = 0.5 * first_weight
+        half_top2[node] = 0.5 * (first_weight + second_weight)
+
+    # 非連結グラフで無関係な成分の上界を含めないよう、連結成分ごとに half_top2 の合計を求める
+    component_id: dict[int, int] = {}
+    component_bound: list[float] = []
+    for node in simple_graph:
+        if node in component_id:
+            continue
+        component_index = len(component_bound)
+        stack = [node]
+        component_id[node] = component_index
+        total_bound = 0.0
+        while stack:
+            current = stack.pop()
+            total_bound += half_top2[current]
+            for neighbor, _ in simple_graph[current]:
+                if neighbor not in component_id:
+                    component_id[neighbor] = component_index
+                    stack.append(neighbor)
+        component_bound.append(total_bound)
+
     def dfs(
         start_node: int,
+        start_half_max: float,
         current_node: int,
         current_distance: float,
         path: list[int],
         visited: set[int],
+        remaining_bound: float,
     ) -> None:
+        # 現在地・始点は残り最大1本、各未訪問駅は残り最大2本しか使えないことから得られる上界で枝刈りする
+        # （remaining_bound 減算の丸め誤差は update_best の rel_tol=1e-9 より十分小さいため実害なし）
+        if (
+            current_distance
+            + half_max_edge[current_node]
+            + start_half_max
+            + remaining_bound
+            <= best_distance
+        ):
+            return
+
         for next_node, weight in simple_graph[current_node]:
             if next_node == start_node:
                 # 単純グラフでは1辺進んだ直後の折り返し（len(path) == 2）だけ辺重複になる
                 if len(path) >= 3:
-                    update_best(current_distance + weight, path + [start_node])
+                    cycle_distance = current_distance + weight
+                    if cycle_distance > best_distance:
+                        update_best(cycle_distance, path + [start_node])
                 continue
 
             if next_node in visited:
@@ -129,14 +176,34 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
             path.append(next_node)
             visited.add(next_node)
 
-            update_best(next_distance, path)
-            dfs(start_node, next_node, next_distance, path, visited)
+            if next_distance > best_distance:
+                update_best(next_distance, path)
+            dfs(
+                start_node,
+                start_half_max,
+                next_node,
+                next_distance,
+                path,
+                visited,
+                remaining_bound - half_top2[next_node],
+            )
 
             visited.remove(next_node)
             path.pop()
 
     for start_node in sorted(simple_graph):
-        dfs(start_node, start_node, 0.0, [start_node], {start_node})
+        component_total_bound = component_bound[component_id[start_node]]
+        if component_total_bound <= best_distance:
+            continue
+        dfs(
+            start_node,
+            half_max_edge[start_node],
+            start_node,
+            0.0,
+            [start_node],
+            {start_node},
+            component_total_bound - half_top2[start_node],
+        )
 
     return best_distance, best_path
 
