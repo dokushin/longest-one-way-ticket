@@ -65,7 +65,7 @@ def build_graph(edges: list[Edge]) -> Graph:
 
 
 def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
-    """素朴な深さ優先探索（DFS）で最長経路の総距離と駅ID列を求める。"""
+    """多重辺を事前整理した単純グラフ上の深さ優先探索（DFS）で最長経路を求める。"""
     if not graph:
         return 0.0, []
 
@@ -83,22 +83,43 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
             best_distance = candidate_distance
             best_path = list(candidate_path)
 
+    # 無向グラフでは各辺が双方向に登録されているため、node < neighbor の片側だけ集計する
+    pair_top_two: dict[tuple[int, int], tuple[float, float]] = {}
+    for node in sorted(graph):
+        for neighbor, weight, _ in graph[node]:
+            if node >= neighbor:
+                continue
+            pair = (node, neighbor)
+            top1, top2 = pair_top_two.get(pair, (-1.0, -1.0))
+            if weight >= top1:
+                pair_top_two[pair] = (weight, top1)
+            elif weight > top2:
+                pair_top_two[pair] = (top1, weight)
+
+    if not pair_top_two:
+        return 0.0, []
+
+    # 3駅以上の経路・非閉路では同じ2駅間を最大1回しか通らないため、最大重み1本だけ残す
+    simple_graph: dict[int, list[tuple[int, float]]] = {}
+    for (u, v), (top1, top2) in sorted(pair_top_two.items()):
+        # 2駅往復の閉路（u -> v -> u）は多重辺の上位2本で決まるため、探索前に評価する
+        if top2 >= 0.0:
+            update_best(top1 + top2, [u, v, u])
+        simple_graph.setdefault(u, []).append((v, top1))
+        simple_graph.setdefault(v, []).append((u, top1))
+
     def dfs(
         start_node: int,
         current_node: int,
         current_distance: float,
         path: list[int],
         visited: set[int],
-        used_edges: set[int],
     ) -> None:
-        for next_node, weight, edge_id in graph[current_node]:
-            # 同じ辺の再利用（2駅間の折り返し往復など）を防ぐ
-            if edge_id in used_edges:
-                continue
-
+        for next_node, weight in simple_graph[current_node]:
             if next_node == start_node:
-                # 始点に戻る閉路はここで完結させ、同じ駅をさらに通過しないよう打ち切る
-                update_best(current_distance + weight, path + [start_node])
+                # 単純グラフでは1辺進んだ直後の折り返し（len(path) == 2）だけ辺重複になる
+                if len(path) >= 3:
+                    update_best(current_distance + weight, path + [start_node])
                 continue
 
             if next_node in visited:
@@ -107,17 +128,15 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
             next_distance = current_distance + weight
             path.append(next_node)
             visited.add(next_node)
-            used_edges.add(edge_id)
 
             update_best(next_distance, path)
-            dfs(start_node, next_node, next_distance, path, visited, used_edges)
+            dfs(start_node, next_node, next_distance, path, visited)
 
-            used_edges.remove(edge_id)
             visited.remove(next_node)
             path.pop()
 
-    for start_node in sorted(graph):
-        dfs(start_node, start_node, 0.0, [start_node], {start_node}, set())
+    for start_node in sorted(simple_graph):
+        dfs(start_node, start_node, 0.0, [start_node], {start_node})
 
     return best_distance, best_path
 
