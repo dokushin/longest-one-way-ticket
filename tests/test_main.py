@@ -302,6 +302,13 @@ class TestLongestPath(unittest.TestCase):
         self.assertEqual(path, [])
         self.assertEqual(validate_path([], path), 0.0)
 
+    def test_long_chain_does_not_hit_recursion_limit(self) -> None:
+        # Python の再帰上限を超える1本道でも RecursionError にならず完走することを確認する
+        node_count = sys.getrecursionlimit() + 200
+        edges = [(station_id, station_id + 1, 1.0) for station_id in range(1, node_count)]
+        path = self.assert_valid_longest_path(edges, float(node_count - 1))
+        self.assertEqual(len(path), node_count)
+
     def test_random_small_graphs_match_naive_dfs(self) -> None:
         # 固定シードの小規模ランダムグラフで、本番実装と素朴な DFS の最長距離一致を検証する
         rng = random.Random(42)

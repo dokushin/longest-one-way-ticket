@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Iterator
 
 Edge = tuple[int, int, float]
 # 各駅の隣接リスト要素: (接続先の駅ID, 距離, 辺ID)
@@ -65,7 +66,7 @@ def build_graph(edges: list[Edge]) -> Graph:
 
 
 def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
-    """単純グラフ化と O(1) 上界枝刈り付きの深さ優先探索（DFS）で最長経路を求める。"""
+    """単純グラフ化・O(1) 上界枝刈り付きの反復版深さ優先探索（DFS）で最長経路を求める。"""
     if not graph:
         return 0.0, []
 
@@ -140,70 +141,75 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
                     stack.append(neighbor)
         component_bound.append(total_bound)
 
-    def dfs(
-        start_node: int,
-        start_half_max: float,
-        current_node: int,
-        current_distance: float,
-        path: list[int],
-        visited: set[int],
-        remaining_bound: float,
-    ) -> None:
-        # 現在地・始点は残り最大1本、各未訪問駅は残り最大2本しか使えないことから得られる上界で枝刈りする
-        # （remaining_bound 減算の丸め誤差は update_best の rel_tol=1e-9 より十分小さいため実害なし）
-        if (
-            current_distance
-            + half_max_edge[current_node]
-            + start_half_max
-            + remaining_bound
-            <= best_distance
-        ):
-            return
-
-        for next_node, weight in simple_graph[current_node]:
-            if next_node == start_node:
-                # 単純グラフでは1辺進んだ直後の折り返し（len(path) == 2）だけ辺重複になる
-                if len(path) >= 3:
-                    cycle_distance = current_distance + weight
-                    if cycle_distance > best_distance:
-                        update_best(cycle_distance, path + [start_node])
-                continue
-
-            if next_node in visited:
-                continue
-
-            next_distance = current_distance + weight
-            path.append(next_node)
-            visited.add(next_node)
-
-            if next_distance > best_distance:
-                update_best(next_distance, path)
-            dfs(
-                start_node,
-                start_half_max,
-                next_node,
-                next_distance,
-                path,
-                visited,
-                remaining_bound - half_top2[next_node],
-            )
-
-            visited.remove(next_node)
-            path.pop()
-
     for start_node in sorted(simple_graph):
         component_total_bound = component_bound[component_id[start_node]]
         if component_total_bound <= best_distance:
             continue
-        dfs(
-            start_node,
-            half_max_edge[start_node],
-            start_node,
-            0.0,
-            [start_node],
-            {start_node},
-            component_total_bound - half_top2[start_node],
-        )
+
+        start_half_max = half_max_edge[start_node]
+        path = [start_node]
+        visited = {start_node}
+        # 再帰上限（約1000）を回避するため、探索状態を明示スタックで管理する
+        # 各要素: (現在駅, 現在距離, 残り上界, 未試行の隣接駅イテレータ)
+        dfs_stack: list[tuple[int, float, float, Iterator[tuple[int, float]]]] = [
+            (
+                start_node,
+                0.0,
+                component_total_bound - half_top2[start_node],
+                iter(simple_graph[start_node]),
+            )
+        ]
+
+        while dfs_stack:
+            current_node, current_distance, remaining_bound, neighbor_iter = dfs_stack[-1]
+
+            pushed = False
+            for next_node, weight in neighbor_iter:
+                if next_node == start_node:
+                    # 単純グラフでは1辺進んだ直後の折り返し（len(path) == 2）だけ辺重複になる
+                    if len(path) >= 3:
+                        cycle_distance = current_distance + weight
+                        if cycle_distance > best_distance:
+                            update_best(cycle_distance, path + [start_node])
+                    continue
+
+                if next_node in visited:
+                    continue
+
+                next_distance = current_distance + weight
+                next_remaining = remaining_bound - half_top2[next_node]
+
+                if next_distance > best_distance:
+                    update_best(next_distance, path + [next_node])
+
+                # 現在地・始点は残り最大1本、各未訪問駅は残り最大2本しか使えないことから得られる上界で枝刈りする
+                # （remaining_bound 減算の丸め誤差は update_best の rel_tol=1e-9 より十分小さいため実害なし）
+                if (
+                    next_distance
+                    + half_max_edge[next_node]
+                    + start_half_max
+                    + next_remaining
+                    <= best_distance
+                ):
+                    continue
+
+                path.append(next_node)
+                visited.add(next_node)
+                dfs_stack.append(
+                    (
+                        next_node,
+                        next_distance,
+                        next_remaining,
+                        iter(simple_graph[next_node]),
+                    )
+                )
+                pushed = True
+                break
+
+            if not pushed:
+                dfs_stack.pop()
+                visited.remove(current_node)
+                path.pop()
 
     return best_distance, best_path
 
