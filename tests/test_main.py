@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import unittest
@@ -15,8 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import main
 
 SAMPLE_FILE = PROJECT_ROOT / "tests" / "data" / "sample.txt"
-REL_TOL = 1e-9
-ABS_TOL = 1e-12
+REL_TOL = 1e-12
 
 
 def validate_path(edges: list[main.Edge], path: list[int]) -> float:
@@ -48,16 +48,16 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> float:
     for weights in available_weights.values():
         weights.sort()
 
-    total_distance = 0.0
+    used_weights: list[float] = []
     for u, v in zip(path, path[1:]):
         pair = (u, v) if u < v else (v, u)
         weights = available_weights.get(pair)
         if not weights:
             raise AssertionError(f"Missing or already-used edge between {u} and {v} in {path}")
         # 同じ無向ペアを2回通るのは2駅往復の閉路のときだけなので、未使用の最大重みを選んでよい
-        total_distance += weights.pop()
+        used_weights.append(weights.pop())
 
-    return total_distance
+    return math.fsum(used_weights)
 
 
 def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
@@ -74,12 +74,10 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
     best_distance = -1.0
     best_path: list[int] = []
 
-    def update_best(candidate_distance: float, candidate_path: list[int]) -> None:
+    def update_best(candidate_weights: list[float], candidate_path: list[int]) -> None:
         nonlocal best_distance, best_path
-        if best_distance >= 0.0 and math.isclose(
-            candidate_distance, best_distance, rel_tol=REL_TOL, abs_tol=ABS_TOL
-        ):
-            return
+        # 本番実装と独立した高精度基準にするため、math.fsum で厳密に合計して比較する
+        candidate_distance = math.fsum(candidate_weights)
         if candidate_distance > best_distance:
             best_distance = candidate_distance
             best_path = list(candidate_path)
@@ -87,7 +85,7 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
     def dfs(
         start_node: int,
         current_node: int,
-        current_distance: float,
+        path_weights: list[float],
         path: list[int],
         visited: set[int],
         used_edges: set[int],
@@ -97,26 +95,29 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
                 continue
 
             if next_node == start_node:
-                update_best(current_distance + weight, path + [start_node])
+                path_weights.append(weight)
+                update_best(path_weights, path + [start_node])
+                path_weights.pop()
                 continue
 
             if next_node in visited:
                 continue
 
-            next_distance = current_distance + weight
+            path_weights.append(weight)
             path.append(next_node)
             visited.add(next_node)
             used_edges.add(edge_id)
 
-            update_best(next_distance, path)
-            dfs(start_node, next_node, next_distance, path, visited, used_edges)
+            update_best(path_weights, path)
+            dfs(start_node, next_node, path_weights, path, visited, used_edges)
 
             used_edges.remove(edge_id)
             visited.remove(next_node)
             path.pop()
+            path_weights.pop()
 
     for start_node in sorted(graph):
-        dfs(start_node, start_node, 0.0, [start_node], {start_node}, set())
+        dfs(start_node, start_node, [], [start_node], {start_node}, set())
 
     return best_distance, best_path
 
@@ -126,11 +127,19 @@ def generate_random_edges(
     min_nodes: int = 2,
     max_nodes: int = 7,
 ) -> list[main.Edge]:
-    """比較テスト用の小規模ランダムグラフを生成する（距離0・多重辺・非連結を含む）。"""
+    """比較テスト用の小規模ランダムグラフを生成する（距離0・多重辺・非連結・木・桁違い重みを含む）。"""
     node_count = rng.randint(min_nodes, max_nodes)
     nodes = sorted(rng.sample(range(1, 100), node_count))
 
+    scale_mode = rng.random()
+
     def random_weight() -> float:
+        if scale_mode < 0.20:
+            # 大重みと小重みを混在させ、相対誤差の大きな比較ミスを検出しやすくする
+            return 1_000_000_000.0 if rng.random() < 0.35 else round(rng.uniform(0.1, 1.0), 2)
+        if scale_mode < 0.35:
+            # 1e-12 付近の微小重みだけで構成し、絶対誤差の比較ミスを検出しやすくする
+            return rng.randint(1, 9) * 1e-13
         kind = rng.random()
         if kind < 0.15:
             return 0.0
@@ -145,8 +154,17 @@ def generate_random_edges(
     else:
         groups = [nodes]
 
+    # 約25%の確率で閉路を持たない木構造（非連結時は森）を生成する
+    is_tree = rng.random() < 0.25
+
     edges: list[main.Edge] = []
     for group in groups:
+        if is_tree:
+            for index in range(1, len(group)):
+                parent = rng.choice(group[:index])
+                edges.append((parent, group[index], random_weight()))
+            continue
+
         for node in group:
             other = rng.choice([candidate for candidate in group if candidate != node])
             edges.append((node, other, random_weight()))
@@ -218,11 +236,11 @@ class TestLongestPath(unittest.TestCase):
         distance, path = main.find_longest_path(main.build_graph(edges))
         validated_distance = validate_path(edges, path)
         self.assertTrue(
-            math.isclose(distance, expected_distance, rel_tol=REL_TOL, abs_tol=ABS_TOL),
+            math.isclose(distance, expected_distance, rel_tol=REL_TOL),
             f"reported distance {distance} != expected {expected_distance} (path={path})",
         )
         self.assertTrue(
-            math.isclose(validated_distance, expected_distance, rel_tol=REL_TOL, abs_tol=ABS_TOL),
+            math.isclose(validated_distance, expected_distance, rel_tol=REL_TOL),
             f"validated distance {validated_distance} != expected {expected_distance} (path={path})",
         )
         return path
@@ -309,6 +327,38 @@ class TestLongestPath(unittest.TestCase):
         path = self.assert_valid_longest_path(edges, float(node_count - 1))
         self.assertEqual(len(path), node_count)
 
+    def test_large_weight_plus_small_weight_extends_path(self) -> None:
+        # 大重みに対する小さな延長（相対差 < 1e-9）でも切り捨てずに延長経路を選ぶことを確認する
+        edges = [(1, 2, 1_000_000_000.0), (2, 3, 0.9)]
+        path = self.assert_valid_longest_path(edges, 1_000_000_000.9)
+        self.assertEqual(len(path), 3)
+
+    def test_tiny_weights_chain_is_not_truncated(self) -> None:
+        # 1e-12 未満の微小距離が連続する経路でも途中で打ち切られないことを確認する
+        edges = [(1, 2, 4e-13), (2, 3, 4e-13), (3, 4, 4e-13)]
+        path = self.assert_valid_longest_path(edges, 1.2e-12)
+        self.assertEqual(len(path), 4)
+
+    def test_input_order_independence_returns_same_path(self) -> None:
+        # 入力行の順序をシャッフルしても決定論的に同じ経路を返すことを確認する
+        base_edges = [
+            (1, 2, 5.0),
+            (2, 3, 5.0),
+            (3, 4, 5.0),
+            (4, 1, 5.0),
+            (1, 3, 2.0),
+            (2, 4, 2.0),
+            (1, 2, 3.0),
+        ]
+        expected_distance, expected_path = main.find_longest_path(main.build_graph(base_edges))
+        rng = random.Random(123)
+        for _ in range(10):
+            shuffled = list(base_edges)
+            rng.shuffle(shuffled)
+            distance, path = main.find_longest_path(main.build_graph(shuffled))
+            self.assertEqual(path, expected_path)
+            self.assertTrue(math.isclose(distance, expected_distance, rel_tol=REL_TOL))
+
     def test_random_small_graphs_match_naive_dfs(self) -> None:
         # 固定シードの小規模ランダムグラフで、本番実装と素朴な DFS の最長距離一致を検証する
         rng = random.Random(42)
@@ -329,15 +379,13 @@ class TestCLI(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, b"")
-        # Windows でも \r\r\n にならず、厳密な \r\n 区切りで終わることを確認する
+        # Windows でも \r\r\n にならず、厳密な \r\n 区切りの整数列で出力されることを確認する
         self.assertNotIn(b"\r\r\n", result.stdout)
-        self.assertTrue(result.stdout.endswith(b"\r\n"))
+        self.assertRegex(result.stdout, rb"^\d+(\r\n\d+)*\r\n$")
 
         lines = result.stdout.split(b"\r\n")[:-1]
         path = [int(line) for line in lines]
-        self.assertTrue(
-            math.isclose(validate_path(edges, path), 17.05, rel_tol=REL_TOL, abs_tol=ABS_TOL)
-        )
+        self.assertTrue(math.isclose(validate_path(edges, path), 17.05, rel_tol=REL_TOL))
 
     def test_cli_empty_input_produces_empty_stdout(self) -> None:
         result = run_cli(b"   \r\n")
@@ -358,6 +406,16 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(b"Error:", result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_cli_error_line_number_after_bom_and_empty_line(self) -> None:
+        # BOM と空行を経た後の不正行でも、入力上の正確な行番号が報告されることを確認する
+        raw = b"\xef\xbb\xbf1, 2, 1.0\r\n\r\n2, 3, bad\r\n"
+        result = run_cli(raw)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"Error: Line 3:", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
 
 
 if __name__ == "__main__":

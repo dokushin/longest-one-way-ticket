@@ -57,12 +57,7 @@ def build_graph(edges: list[Edge]) -> Graph:
 
     for edge_id, (start_id, end_id, distance) in enumerate(edges):
         graph.setdefault(start_id, []).append((end_id, distance, edge_id))
-        # 有向グラフへ切り替える場合は、この逆方向の追加行を削除する
         graph.setdefault(end_id, []).append((start_id, distance, edge_id))
-
-    # 探索順序を固定し、同点時に毎回同じ経路を選ぶため駅ID・辺ID昇順に並べる
-    for neighbors in graph.values():
-        neighbors.sort(key=lambda neighbor: (neighbor[0], neighbor[2]))
 
     return graph
 
@@ -139,11 +134,6 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
 
     def update_best(candidate_distance: float, candidate_path: list[int]) -> None:
         nonlocal best_distance, best_path
-        # 加算順による微小な浮動小数点誤差を同点とみなし、最初に見つけた経路を維持する
-        if best_distance >= 0.0 and math.isclose(
-            candidate_distance, best_distance, rel_tol=1e-9, abs_tol=1e-12
-        ):
-            return
         if candidate_distance > best_distance:
             best_distance = candidate_distance
             best_path = list(candidate_path)
@@ -158,13 +148,15 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
         first_weight = neighbors[0][1]
         second_weight = neighbors[1][1] if len(neighbors) >= 2 else 0.0
         half_max_edge[node] = 0.5 * first_weight
-        half_top2[node] = 0.5 * (first_weight + second_weight)
+        half_top2[node] = 0.5 * first_weight + 0.5 * second_weight
 
     component_id, component_bound = _compute_component_bounds(simple_graph, half_top2)
 
     for start_node in sorted(simple_graph):
         component_total_bound = component_bound[component_id[start_node]]
-        if component_total_bound <= best_distance:
+        # 上界の合算・減算に伴う丸め誤差で最適解を誤って枝刈りしないための微小な安全マージン
+        bound_margin = component_total_bound * 1e-12
+        if component_total_bound + bound_margin <= best_distance:
             continue
 
         start_half_max = half_max_edge[start_node]
@@ -204,12 +196,13 @@ def find_longest_path(graph: Graph) -> tuple[float, list[int]]:
                     update_best(next_distance, path + [next_node])
 
                 # 現在地・始点は残り最大1本、各未訪問駅は残り最大2本しか使えないことから得られる上界で枝刈りする
-                # （remaining_bound 減算の丸め誤差は update_best の rel_tol=1e-9 より十分小さいため実害なし）
+                # 浮動小数点減算の丸め誤差を吸収するため、上界側に bound_margin を加算する
                 if (
                     next_distance
                     + half_max_edge[next_node]
                     + start_half_max
                     + next_remaining
+                    + bound_margin
                     <= best_distance
                 ):
                     continue
