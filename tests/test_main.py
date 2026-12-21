@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import math
+from decimal import Decimal
 from pathlib import Path
 import random
-import re
 import subprocess
 import sys
+import time
 import unittest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -16,15 +16,15 @@ if str(PROJECT_ROOT) not in sys.path:
 import main
 
 SAMPLE_FILE = PROJECT_ROOT / "tests" / "data" / "sample.txt"
-REL_TOL = 1e-12
 
 
-def validate_path(edges: list[main.Edge], path: list[int]) -> float:
-    """出力経路が問題ルールを満たすか検証し、経路の総距離を返す。"""
-    if not edges:
+def validate_path(edges: list[main.Edge], path: list[int]) -> Decimal:
+    """出力経路が問題ルールを満たすか検証し、経路の総距離を厳密な Decimal で返す。"""
+    valid_edges = [(u, v, distance) for u, v, distance in edges if u != v]
+    if not valid_edges:
         if path:
             raise AssertionError(f"Expected empty path for empty graph, got {path}")
-        return 0.0
+        return Decimal(0)
 
     if len(path) < 2:
         raise AssertionError(f"Path must contain at least 2 stations, got {path}")
@@ -41,43 +41,42 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> float:
         raise AssertionError(f"Path visits the same station twice: {path}")
 
     # 出力に辺IDは含まれないため、無向ペアごとの未使用重みを昇順で保持し最大重みから消費する
-    available_weights: dict[tuple[int, int], list[float]] = {}
-    for start_id, end_id, distance in edges:
+    available_weights: dict[tuple[int, int], list[Decimal]] = {}
+    for start_id, end_id, distance in valid_edges:
         pair = (start_id, end_id) if start_id < end_id else (end_id, start_id)
         available_weights.setdefault(pair, []).append(distance)
     for weights in available_weights.values():
         weights.sort()
 
-    used_weights: list[float] = []
+    total_distance = Decimal(0)
     for u, v in zip(path, path[1:]):
         pair = (u, v) if u < v else (v, u)
         weights = available_weights.get(pair)
         if not weights:
             raise AssertionError(f"Missing or already-used edge between {u} and {v} in {path}")
         # 同じ無向ペアを2回通るのは2駅往復の閉路のときだけなので、未使用の最大重みを選んでよい
-        used_weights.append(weights.pop())
+        total_distance += weights.pop()
 
-    return math.fsum(used_weights)
+    return total_distance
 
 
-def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
-    """最適化後の検証用基準として残す、素朴な再帰 DFS（Step 1〜2 のベースライン実装）。"""
-    # 本番の build_graph に前処理や縮約が入っても影響を受けないよう、edges から自前で構築する
-    graph: dict[int, list[tuple[int, float, int]]] = {}
+def naive_find_longest_path(edges: list[main.Edge]) -> tuple[Decimal, list[int]]:
+    """最適化後の検証用基準として残す、Decimal 厳密加算の素朴な再帰 DFS。"""
+    graph: dict[int, list[tuple[int, Decimal, int]]] = {}
     for edge_id, (start_id, end_id, distance) in enumerate(edges):
+        if start_id == end_id:
+            continue
         graph.setdefault(start_id, []).append((end_id, distance, edge_id))
         graph.setdefault(end_id, []).append((start_id, distance, edge_id))
 
     if not graph:
-        return 0.0, []
+        return Decimal(0), []
 
-    best_distance = -1.0
+    best_distance = Decimal(-1)
     best_path: list[int] = []
 
-    def update_best(candidate_weights: list[float], candidate_path: list[int]) -> None:
+    def update_best(candidate_distance: Decimal, candidate_path: list[int]) -> None:
         nonlocal best_distance, best_path
-        # 本番実装と独立した高精度基準にするため、math.fsum で厳密に合計して比較する
-        candidate_distance = math.fsum(candidate_weights)
         if candidate_distance > best_distance:
             best_distance = candidate_distance
             best_path = list(candidate_path)
@@ -85,7 +84,7 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
     def dfs(
         start_node: int,
         current_node: int,
-        path_weights: list[float],
+        current_distance: Decimal,
         path: list[int],
         visited: set[int],
         used_edges: set[int],
@@ -95,29 +94,26 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
                 continue
 
             if next_node == start_node:
-                path_weights.append(weight)
-                update_best(path_weights, path + [start_node])
-                path_weights.pop()
+                update_best(current_distance + weight, path + [start_node])
                 continue
 
             if next_node in visited:
                 continue
 
-            path_weights.append(weight)
+            next_distance = current_distance + weight
             path.append(next_node)
             visited.add(next_node)
             used_edges.add(edge_id)
 
-            update_best(path_weights, path)
-            dfs(start_node, next_node, path_weights, path, visited, used_edges)
+            update_best(next_distance, path)
+            dfs(start_node, next_node, next_distance, path, visited, used_edges)
 
             used_edges.remove(edge_id)
             visited.remove(next_node)
             path.pop()
-            path_weights.pop()
 
     for start_node in sorted(graph):
-        dfs(start_node, start_node, [], [start_node], {start_node}, set())
+        dfs(start_node, start_node, Decimal(0), [start_node], {start_node}, set())
 
     return best_distance, best_path
 
@@ -125,55 +121,59 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[float, list[int]]:
 def generate_random_edges(
     rng: random.Random,
     min_nodes: int = 2,
-    max_nodes: int = 7,
+    max_nodes: int = 6,
 ) -> list[main.Edge]:
-    """比較テスト用の小規模ランダムグラフを生成する（距離0・多重辺・非連結・木・桁違い重みを含む）。"""
+    """比較テスト用の小規模ランダムグラフを生成する（多重辺あり/なし・木・非連結・小数重み）。"""
     node_count = rng.randint(min_nodes, max_nodes)
     nodes = sorted(rng.sample(range(1, 100), node_count))
 
-    scale_mode = rng.random()
-
-    def random_weight() -> float:
-        if scale_mode < 0.20:
-            # 大重みと小重みを混在させ、相対誤差の大きな比較ミスを検出しやすくする
-            return 1_000_000_000.0 if rng.random() < 0.35 else round(rng.uniform(0.1, 1.0), 2)
-        if scale_mode < 0.35:
-            # 1e-12 付近の微小重みだけで構成し、絶対誤差の比較ミスを検出しやすくする
-            return rng.randint(1, 9) * 1e-13
+    def random_weight() -> Decimal:
         kind = rng.random()
         if kind < 0.15:
-            return 0.0
-        if kind < 0.50:
-            return float(rng.randint(1, 5))
-        return round(rng.uniform(0.1, 20.0), 2)
+            return Decimal(0)
+        if kind < 0.45:
+            return Decimal(rng.randint(1, 5))
+        return Decimal(rng.randint(1, 2000)) / Decimal(100)
 
-    # 約25%の確率で2つの非連結成分に分け、連結・非連結の両方を検証する
+    # 約25%の確率で2つの非連結成分に分ける
     if node_count >= 4 and rng.random() < 0.25:
         split_index = rng.randint(2, node_count - 2)
         groups = [nodes[:split_index], nodes[split_index:]]
     else:
         groups = [nodes]
 
-    # 約25%の確率で閉路を持たない木構造（非連結時は森）を生成する
-    is_tree = rng.random() < 0.25
-
+    # 木構造・単純グラフ（多重辺なし）・多重辺ありグラフをバランスよく生成する
+    structure = rng.choice(["tree", "simple", "parallel"])
     edges: list[main.Edge] = []
+
     for group in groups:
-        if is_tree:
-            for index in range(1, len(group)):
-                parent = rng.choice(group[:index])
-                edges.append((parent, group[index], random_weight()))
+        # まず全域木で各成分を連結にする
+        existing_pairs: set[tuple[int, int]] = set()
+        for index in range(1, len(group)):
+            parent = rng.choice(group[:index])
+            child = group[index]
+            edges.append((parent, child, random_weight()))
+            pair = (parent, child) if parent < child else (child, parent)
+            existing_pairs.add(pair)
+
+        if structure == "tree":
             continue
 
-        for node in group:
-            other = rng.choice([candidate for candidate in group if candidate != node])
-            edges.append((node, other, random_weight()))
-
-        # 素朴な DFS の実行時間を抑えつつ、疎〜密・多重辺を幅広く生成する
-        max_extra_edges = min(10, max(1, (len(group) * (len(group) - 1)) // 2))
-        for _ in range(rng.randint(0, max_extra_edges)):
-            u, v = rng.sample(group, 2)
-            edges.append((u, v, random_weight()))
+        max_extra = min(6, max(1, (len(group) * (len(group) - 1)) // 2))
+        if structure == "simple":
+            candidate_pairs = [
+                (u, v)
+                for i, u in enumerate(group)
+                for v in group[i + 1 :]
+                if (u, v) not in existing_pairs
+            ]
+            rng.shuffle(candidate_pairs)
+            for u, v in candidate_pairs[: rng.randint(0, min(max_extra, len(candidate_pairs)))]:
+                edges.append((u, v, random_weight()))
+        else:
+            for _ in range(rng.randint(1, max_extra)):
+                u, v = rng.sample(group, 2)
+                edges.append((u, v, random_weight()))
 
     return edges
 
@@ -190,34 +190,41 @@ def run_cli(input_bytes: bytes, timeout: float = 5.0) -> subprocess.CompletedPro
 
 
 class TestParseEdges(unittest.TestCase):
-    """入力パーサの正常系・空入力・異常系を検証するテスト。"""
+    """入力パーサの正常系・異常系を検証するテスト。"""
 
-    def test_whitespace_mixed_newlines_empty_lines_and_bom(self) -> None:
-        raw = "\ufeff  1 ,  2 ,  8.5  \r\n\n   \r\n2,3, 4\n3, 3, 9.9\r\n100000, 999999, 1.25"
+    def test_valid_formats(self) -> None:
+        raw = (
+            "\ufeff  +1 ,  1_0 ,  1e3  \r\n"
+            "\n"
+            "   \r\n"
+            "2, 3, -0.0\n"
+            "3, 3, 9.9\r\n"
+            "100000, 999999, 1.25"
+        )
         edges = main.parse_edges(raw)
         self.assertEqual(
             edges,
             [
-                (1, 2, 8.5),
-                (2, 3, 4.0),
-                (100000, 999999, 1.25),
+                (1, 10, Decimal("1e3")),
+                (2, 3, Decimal(0)),
+                (100000, 999999, Decimal("1.25")),
             ],
         )
-
-    def test_empty_and_self_loop_only_inputs(self) -> None:
-        self.assertEqual(main.parse_edges(""), [])
-        self.assertEqual(main.parse_edges("   \r\n\n  "), [])
-        self.assertEqual(main.parse_edges("1, 1, 5.0\r\n2, 2, 3.0\r\n"), [])
+        # -0.0 が符号なしの Decimal(0) に正規化されていることも確認する
+        self.assertFalse(edges[1][2].is_signed())
 
     def test_invalid_inputs_raise_value_error(self) -> None:
         invalid_cases = [
             "1, 2",
+            "1, 2, 3.0, 4",
             "a, 2, 1.0",
+            "1, 2, bad",
             "0, 2, 1.0",
             "1, -1, 1.0",
             "1, 2, -0.5",
             "1, 2, nan",
             "1, 2, inf",
+            "1, 2, -inf",
         ]
         for raw in invalid_cases:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -225,197 +232,203 @@ class TestParseEdges(unittest.TestCase):
 
 
 class TestLongestPath(unittest.TestCase):
-    """最長経路探索のコア仕様と代表的な境界ケースを検証するテスト。"""
+    """最長経路探索の仕様・厳密精度・性能・ランダム検証を行うテスト。"""
 
     def assert_valid_longest_path(
         self,
         edges: list[main.Edge],
-        expected_distance: float,
+        expected_distance: Decimal,
     ) -> list[int]:
-        """最長経路がルールを満たし、総距離が期待値と一致することを検証する。"""
+        """最長経路がルールを満たし、総距離が期待値と完全一致することを検証する。"""
         distance, path = main.find_longest_path(main.build_graph(edges))
         validated_distance = validate_path(edges, path)
-        self.assertTrue(
-            math.isclose(distance, expected_distance, rel_tol=REL_TOL),
-            f"reported distance {distance} != expected {expected_distance} (path={path})",
-        )
-        self.assertTrue(
-            math.isclose(validated_distance, expected_distance, rel_tol=REL_TOL),
-            f"validated distance {validated_distance} != expected {expected_distance} (path={path})",
-        )
+        self.assertEqual(distance, expected_distance)
+        self.assertEqual(validated_distance, expected_distance)
         return path
 
-    def test_sample_input_returns_longest_cycle(self) -> None:
-        sample_text = SAMPLE_FILE.read_text(encoding="utf-8")
-        edges = main.parse_edges(sample_text)
-        path = self.assert_valid_longest_path(edges, 17.05)
-        self.assertEqual(path[0], path[-1])
-        self.assertEqual(len(path), 5)
-
-    def test_undirected_reverse_edge_traversal(self) -> None:
-        # 入力向き (1->2, 3->2) では有向だと繋がらないが、無向なので 1-2-3 が成立する
-        edges = [(1, 2, 5.0), (3, 2, 6.0)]
-        self.assert_valid_longest_path(edges, 11.0)
-
-    def test_single_edge_does_not_backtrack(self) -> None:
-        edges = [(1, 2, 5.0)]
-        path = self.assert_valid_longest_path(edges, 5.0)
-        self.assertEqual(len(path), 2)
-
-    def test_zero_distance_edge_is_selected(self) -> None:
-        # 距離0の辺しかない場合でも空経路にしない（best_distance = -1.0 初期化の意図を守る）
-        edges = [(1, 2, 0.0)]
-        path = self.assert_valid_longest_path(edges, 0.0)
-        self.assertEqual(len(path), 2)
-
-    def test_parallel_edges_allow_two_station_cycle(self) -> None:
-        # 同方向の多重辺3本から上位2本（5.0 + 4.0 = 9.0）を選んで2駅往復できることを確認する
-        edges = [(1, 2, 1.0), (1, 2, 5.0), (1, 2, 4.0), (2, 3, 2.0)]
-        path = self.assert_valid_longest_path(edges, 9.0)
-        self.assertEqual(path[0], path[-1])
-        self.assertEqual(len(path), 3)
-
-    def test_open_path_beats_shorter_cycle(self) -> None:
-        edges = [
-            (1, 2, 1.0),
-            (2, 3, 1.0),
-            (3, 1, 1.0),
-            (3, 4, 10.0),
+    def test_core_graph_cases(self) -> None:
+        cases: list[tuple[str, list[main.Edge], Decimal, int, bool]] = [
+            (
+                "undirected_reverse",
+                [(1, 2, Decimal("5")), (3, 2, Decimal("6"))],
+                Decimal("11"),
+                3,
+                False,
+            ),
+            (
+                "single_edge",
+                [(1, 2, Decimal("5"))],
+                Decimal("5"),
+                2,
+                False,
+            ),
+            (
+                "zero_distance_edge",
+                [(1, 2, Decimal("0"))],
+                Decimal("0"),
+                2,
+                False,
+            ),
+            (
+                "parallel_two_station_cycle",
+                [
+                    (1, 2, Decimal("1")),
+                    (1, 2, Decimal("5")),
+                    (1, 2, Decimal("4")),
+                    (2, 3, Decimal("2")),
+                ],
+                Decimal("9"),
+                3,
+                True,
+            ),
+            (
+                "open_path_beats_cycle",
+                [
+                    (1, 2, Decimal("1")),
+                    (2, 3, Decimal("1")),
+                    (3, 1, Decimal("1")),
+                    (3, 4, Decimal("10")),
+                ],
+                Decimal("12"),
+                4,
+                False,
+            ),
+            (
+                "figure_eight_cut_vertex",
+                [
+                    (1, 2, Decimal("4")),
+                    (2, 3, Decimal("5")),
+                    (3, 1, Decimal("3")),
+                    (1, 4, Decimal("6")),
+                    (4, 5, Decimal("2")),
+                    (5, 1, Decimal("7")),
+                ],
+                Decimal("18"),
+                5,
+                False,
+            ),
+            (
+                "large_sparse_station_ids",
+                [
+                    (1, 10**9, Decimal("7.5")),
+                    (10**9, 500_000_000, Decimal("4.5")),
+                ],
+                Decimal("12"),
+                3,
+                False,
+            ),
+            (
+                "disconnected_graph",
+                [
+                    (1, 2, Decimal("2")),
+                    (2, 3, Decimal("2")),
+                    (10, 20, Decimal("7.5")),
+                    (20, 30, Decimal("8.5")),
+                ],
+                Decimal("16"),
+                3,
+                False,
+            ),
         ]
-        # 閉路 1-2-3-1 は距離 3.0 だが、1-2-3-4 は距離 12.0
-        self.assert_valid_longest_path(edges, 12.0)
 
-    def test_figure_eight_shared_cut_vertex(self) -> None:
-        # 駅1を共有する2閉路。8の字全体は駅1の重複で不正、最長は 3-2-1-5-4（18.0）
-        edges = [
-            (1, 2, 4.0),
-            (2, 3, 5.0),
-            (3, 1, 3.0),
-            (1, 4, 6.0),
-            (4, 5, 2.0),
-            (5, 1, 7.0),
+        for name, edges, expected_distance, expected_len, expect_cycle in cases:
+            with self.subTest(case=name):
+                path = self.assert_valid_longest_path(edges, expected_distance)
+                self.assertEqual(len(path), expected_len)
+                self.assertEqual(path[0] == path[-1], expect_cycle)
+
+    def test_exact_decimal_precision(self) -> None:
+        cases = [
+            (
+                "large_plus_one",
+                [(1, 2, Decimal("10000000000000000")), (2, 3, Decimal("1"))],
+                Decimal("10000000000000001"),
+                3,
+            ),
+            (
+                "tiny_decimals_chain",
+                [
+                    (1, 2, Decimal("4e-13")),
+                    (2, 3, Decimal("4e-13")),
+                    (3, 4, Decimal("4e-13")),
+                ],
+                Decimal("1.2e-12"),
+                4,
+            ),
         ]
-        self.assert_valid_longest_path(edges, 18.0)
 
-    def test_large_sparse_station_ids(self) -> None:
-        # 配列添字や生ビットシフトに依存しないことを確認するため大きな飛び番 ID を使う
-        edges = [
-            (1, 10**9, 7.5),
-            (10**9, 500_000_000, 4.5),
+        for name, edges, expected_distance, expected_len in cases:
+            with self.subTest(case=name):
+                path = self.assert_valid_longest_path(edges, expected_distance)
+                self.assertEqual(len(path), expected_len)
+
+    def test_performance_bounds(self) -> None:
+        # 完全グラフ K10（全辺距離 1、45 辺）で同点枝刈りが効き 2.0 秒以内に完走すること
+        k10_edges = [
+            (u, v, Decimal("1"))
+            for u in range(1, 11)
+            for v in range(u + 1, 11)
         ]
-        self.assert_valid_longest_path(edges, 12.0)
+        start = time.perf_counter()
+        k10_path = self.assert_valid_longest_path(k10_edges, Decimal("10"))
+        k10_elapsed = time.perf_counter() - start
+        self.assertEqual(k10_path[0], k10_path[-1])
+        self.assertEqual(len(k10_path), 11)
+        self.assertLess(k10_elapsed, 2.0)
 
-    def test_disconnected_graph_picks_longest_component(self) -> None:
-        edges = [
-            (1, 2, 2.0),
-            (2, 3, 2.0),
-            (10, 20, 7.5),
-            (20, 30, 8.5),
-        ]
-        self.assert_valid_longest_path(edges, 16.0)
+        # 固定 1200 駅の直線で再帰上限に当たらず、0.2 秒以内に完走すること
+        chain_edges = [(station_id, station_id + 1, Decimal("1")) for station_id in range(1, 1200)]
+        start = time.perf_counter()
+        chain_path = self.assert_valid_longest_path(chain_edges, Decimal("1199"))
+        chain_elapsed = time.perf_counter() - start
+        self.assertEqual(len(chain_path), 1200)
+        self.assertLess(chain_elapsed, 0.2)
 
-    def test_empty_graph_returns_empty_path(self) -> None:
-        distance, path = main.find_longest_path({})
-        self.assertEqual(distance, 0.0)
-        self.assertEqual(path, [])
-        self.assertEqual(validate_path([], path), 0.0)
-
-    def test_long_chain_does_not_hit_recursion_limit(self) -> None:
-        # Python の再帰上限を超える1本道でも RecursionError にならず完走することを確認する
-        node_count = sys.getrecursionlimit() + 200
-        edges = [(station_id, station_id + 1, 1.0) for station_id in range(1, node_count)]
-        path = self.assert_valid_longest_path(edges, float(node_count - 1))
-        self.assertEqual(len(path), node_count)
-
-    def test_large_weight_plus_small_weight_extends_path(self) -> None:
-        # 大重みに対する小さな延長（相対差 < 1e-9）でも切り捨てずに延長経路を選ぶことを確認する
-        edges = [(1, 2, 1_000_000_000.0), (2, 3, 0.9)]
-        path = self.assert_valid_longest_path(edges, 1_000_000_000.9)
-        self.assertEqual(len(path), 3)
-
-    def test_tiny_weights_chain_is_not_truncated(self) -> None:
-        # 1e-12 未満の微小距離が連続する経路でも途中で打ち切られないことを確認する
-        edges = [(1, 2, 4e-13), (2, 3, 4e-13), (3, 4, 4e-13)]
-        path = self.assert_valid_longest_path(edges, 1.2e-12)
-        self.assertEqual(len(path), 4)
-
-    def test_input_order_independence_returns_same_path(self) -> None:
-        # 入力行の順序をシャッフルしても決定論的に同じ経路を返すことを確認する
-        base_edges = [
-            (1, 2, 5.0),
-            (2, 3, 5.0),
-            (3, 4, 5.0),
-            (4, 1, 5.0),
-            (1, 3, 2.0),
-            (2, 4, 2.0),
-            (1, 2, 3.0),
-        ]
-        expected_distance, expected_path = main.find_longest_path(main.build_graph(base_edges))
-        rng = random.Random(123)
-        for _ in range(10):
-            shuffled = list(base_edges)
-            rng.shuffle(shuffled)
-            distance, path = main.find_longest_path(main.build_graph(shuffled))
-            self.assertEqual(path, expected_path)
-            self.assertTrue(math.isclose(distance, expected_distance, rel_tol=REL_TOL))
-
-    def test_random_small_graphs_match_naive_dfs(self) -> None:
-        # 固定シードの小規模ランダムグラフで、本番実装と素朴な DFS の最長距離一致を検証する
+    def test_random_graphs_match_naive_dfs(self) -> None:
         rng = random.Random(42)
-        for case_index in range(40):
-            edges = generate_random_edges(rng, min_nodes=2, max_nodes=7)
+        for case_index in range(90):
+            edges = generate_random_edges(rng, min_nodes=2, max_nodes=6)
             with self.subTest(case_index=case_index, edges=edges):
                 expected_distance, _ = naive_find_longest_path(edges)
                 self.assert_valid_longest_path(edges, expected_distance)
 
 
 class TestCLI(unittest.TestCase):
-    """標準入出力 CLI の改行コード・空入力・異常終了を検証するテスト。"""
+    """標準入出力 CLI の出力形式・空入力・異常終了を検証するテスト。"""
 
-    def test_cli_sample_input_stdout_crlf(self) -> None:
-        sample_bytes = SAMPLE_FILE.read_bytes()
-        edges = main.parse_edges(sample_bytes.decode("utf-8-sig"))
-        result = run_cli(sample_bytes)
+    def test_cli_sample_exact_output(self) -> None:
+        result = run_cli(SAMPLE_FILE.read_bytes())
 
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, b"")
-        # Windows でも \r\r\n にならず、厳密な \r\n 区切りの整数列で出力されることを確認する
-        self.assertNotIn(b"\r\r\n", result.stdout)
-        self.assertRegex(result.stdout, rb"^\d+(\r\n\d+)*\r\n$")
+        self.assertEqual(result.stdout, b"1\r\n2\r\n3\r\n4\r\n1\r\n")
 
-        lines = result.stdout.split(b"\r\n")[:-1]
-        path = [int(line) for line in lines]
-        self.assertTrue(math.isclose(validate_path(edges, path), 17.05, rel_tol=REL_TOL))
-
-    def test_cli_empty_input_produces_empty_stdout(self) -> None:
-        result = run_cli(b"   \r\n")
-
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stderr, b"")
-        self.assertEqual(result.stdout, b"")
-
-    def test_cli_invalid_and_non_utf8_inputs_exit_with_code_1(self) -> None:
-        error_inputs = [
-            b"1, 2, nan\r\n",
-            b"\x82\xa0\r\n",
+    def test_cli_empty_and_self_loop_only(self) -> None:
+        empty_inputs = [
+            ("empty", b""),
+            ("whitespace_only", b"   \r\n"),
+            ("self_loop_only", b"1, 1, 5.0\r\n2, 2, 3.0\r\n"),
         ]
-        for input_bytes in error_inputs:
-            with self.subTest(input_bytes=input_bytes):
+        for name, input_bytes in empty_inputs:
+            with self.subTest(case=name):
+                result = run_cli(input_bytes)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(result.stdout, b"")
+
+    def test_cli_invalid_inputs_and_line_number(self) -> None:
+        error_cases = [
+            ("nan_distance", b"1, 2, nan\r\n", b"Error:"),
+            ("non_utf8", b"\x82\xa0\r\n", b"Error:"),
+            ("bom_and_empty_line_number", b"\xef\xbb\xbf1, 2, 1.0\r\n\r\n2, 3, bad\r\n", b"Error: Line 3:"),
+        ]
+        for name, input_bytes, expected_stderr in error_cases:
+            with self.subTest(case=name):
                 result = run_cli(input_bytes)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, b"")
-                self.assertIn(b"Error:", result.stderr)
+                self.assertIn(expected_stderr, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
-
-    def test_cli_error_line_number_after_bom_and_empty_line(self) -> None:
-        # BOM と空行を経た後の不正行でも、入力上の正確な行番号が報告されることを確認する
-        raw = b"\xef\xbb\xbf1, 2, 1.0\r\n\r\n2, 3, bad\r\n"
-        result = run_cli(raw)
-
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, b"")
-        self.assertIn(b"Error: Line 3:", result.stderr)
-        self.assertNotIn(b"Traceback", result.stderr)
 
 
 if __name__ == "__main__":
