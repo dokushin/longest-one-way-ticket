@@ -255,7 +255,7 @@ class TestLongestPath(unittest.TestCase):
         expected_distance: Decimal,
     ) -> list[int]:
         """最長経路がルールを満たし、総距離が期待値と完全一致することを検証する。"""
-        distance, path = main.find_longest_path(main.build_graph(edges))
+        distance, path = main.find_longest_path(edges)
         validated_distance = validate_path(edges, path)
         self.assertEqual(distance, expected_distance)
         self.assertEqual(validated_distance, expected_distance)
@@ -344,7 +344,7 @@ class TestLongestPath(unittest.TestCase):
                 3,
                 False,
             ),
-            # 始点へ戻る辺の分（start_max_edge）が上界に無いと、閉路 9 が枝刈りされ非閉路 8 を返す
+            # 始点へ戻る辺の分（closing_bound）が上界に無いと、閉路 9 が枝刈りされ非閉路 8 を返す
             (
                 "cycle_beats_open_path",
                 [
@@ -413,10 +413,22 @@ class TestLongestPath(unittest.TestCase):
             ("longer_neighbor_first", [(1, 2, one), (2, 3, one), (3, 1, two)], [1, 3, 2, 1]),
             # 一本道 3-4-1-5 では、両端のうち駅IDが小さい 3 が始点になる
             ("smaller_start_first", [(1, 4, one), (1, 5, one), (3, 4, one)], [3, 4, 1, 5]),
+            # 閉路は最小IDの駅 4 が始点になる（closing_bound を 0 にする不等号が逆だと 6 が始点になる）
+            (
+                "cycle_from_smallest_station",
+                [
+                    (1, 2, Decimal("3")),
+                    (2, 3, Decimal("5")),
+                    (4, 5, Decimal("2")),
+                    (5, 6, Decimal("5")),
+                    (4, 6, Decimal("2")),
+                ],
+                [4, 5, 6, 4],
+            ),
         ]
         for name, edges, expected_path in cases:
             with self.subTest(case=name):
-                _, path = main.find_longest_path(main.build_graph(edges))
+                _, path = main.find_longest_path(edges)
                 self.assertEqual(path, expected_path)
 
     def test_performance_bounds(self) -> None:
@@ -427,7 +439,7 @@ class TestLongestPath(unittest.TestCase):
             for v in range(u + 1, 11)
         ]
         start = time.perf_counter()
-        k10_distance, k10_path = main.find_longest_path(main.build_graph(k10_edges))
+        k10_distance, k10_path = main.find_longest_path(k10_edges)
         k10_elapsed = time.perf_counter() - start
         self.assertEqual(k10_distance, Decimal("10"))
         self.assertEqual(validate_path(k10_edges, k10_path), Decimal("10"))
@@ -439,7 +451,7 @@ class TestLongestPath(unittest.TestCase):
         # 制限時間は、実行環境の差で不安定にならないよう余裕を持たせている
         chain_edges = [(station_id, station_id + 1, Decimal("1")) for station_id in range(1, 1200)]
         start = time.perf_counter()
-        chain_distance, chain_path = main.find_longest_path(main.build_graph(chain_edges))
+        chain_distance, chain_path = main.find_longest_path(chain_edges)
         chain_elapsed = time.perf_counter() - start
         self.assertEqual(chain_distance, Decimal("1199"))
         self.assertEqual(validate_path(chain_edges, chain_path), Decimal("1199"))

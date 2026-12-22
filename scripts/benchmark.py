@@ -104,13 +104,12 @@ def build_benchmark_cases() -> list[tuple[str, list[main.Edge]]]:
 
 
 def measure_case(edges: list[main.Edge]) -> tuple[int, int, float, str, str]:
-    """build_graph から find_longest_path までの実行時間と結果を計測する。"""
+    """find_longest_path（グラフ構築を含む）の実行時間と結果を計測する。"""
     station_ids = {station_id for start_id, end_id, _ in edges for station_id in (start_id, end_id)}
     start_time = time.perf_counter()
     try:
         # 前処理の最適化も含めて公平に比較するため、グラフ構築から探索完了までを計測する
-        graph = main.build_graph(edges)
-        distance, path = main.find_longest_path(graph)
+        distance, path = main.find_longest_path(edges)
         elapsed = time.perf_counter() - start_time
         return len(station_ids), len(edges), elapsed, f"{distance:.2f}", str(len(path))
     except RecursionError:
