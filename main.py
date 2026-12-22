@@ -65,40 +65,30 @@ def build_graph(edges: list[Edge]) -> Graph:
     return graph
 
 
-def _simplify_graph(
-    graph: Graph,
-    scale: Decimal,
-) -> tuple[SimpleGraph, list[tuple[int, list[int]]]]:
-    """距離を整数化して多重辺を最大1本に整理した単純グラフと、2駅往復閉路の候補リストを返す。"""
+def _simplify_graph(graph: Graph, scale: Decimal) -> SimpleGraph:
+    """距離を整数化し、同じ2駅間の多重辺を最大距離1本に統合した単純グラフを返す。"""
     # 無向グラフでは各辺が双方向に登録されているため、node < neighbor の片側だけ集計する
-    pair_top_two: dict[tuple[int, int], tuple[int, int]] = {}
+    pair_max_weight: dict[tuple[int, int], int] = {}
     for node in sorted(graph):
         for neighbor, weight, _ in graph[node]:
             if node >= neighbor:
                 continue
             scaled_weight = int(weight * scale)
             pair = (node, neighbor)
-            top1, top2 = pair_top_two.get(pair, (-1, -1))
-            if scaled_weight >= top1:
-                pair_top_two[pair] = (scaled_weight, top1)
-            elif scaled_weight > top2:
-                pair_top_two[pair] = (top1, scaled_weight)
+            if scaled_weight > pair_max_weight.get(pair, -1):
+                pair_max_weight[pair] = scaled_weight
 
-    # 3駅以上の経路・非閉路では同じ2駅間を最大1回しか通らないため、最大重み1本だけ残す
+    # 閉路は3駅以上のみ許可するため、同じ2駅間は最大距離の1本だけ残せばよい
     simple_graph: SimpleGraph = {}
-    two_station_cycles: list[tuple[int, list[int]]] = []
-    for (u, v), (top1, top2) in sorted(pair_top_two.items()):
-        # 2駅往復の閉路（u -> v -> u）は多重辺の上位2本で決まるため、探索前に候補として集める
-        if top2 >= 0:
-            two_station_cycles.append((top1 + top2, [u, v, u]))
-        simple_graph.setdefault(u, []).append((v, top1))
-        simple_graph.setdefault(v, []).append((u, top1))
+    for (u, v), max_weight in sorted(pair_max_weight.items()):
+        simple_graph.setdefault(u, []).append((v, max_weight))
+        simple_graph.setdefault(v, []).append((u, max_weight))
 
     # 長い辺から優先して試すことで序盤に大きな best_distance を見つけ、枝刈りを効きやすくする
     for neighbors in simple_graph.values():
         neighbors.sort(key=lambda neighbor: (-neighbor[1], neighbor[0]))
 
-    return simple_graph, two_station_cycles
+    return simple_graph
 
 
 def _compute_component_bounds(
@@ -141,7 +131,7 @@ def find_longest_path(graph: Graph) -> tuple[Decimal, list[int]]:
                 max_decimals = max(max_decimals, -exponent)
     scale = Decimal(10) ** max_decimals
 
-    simple_graph, two_station_cycles = _simplify_graph(graph, scale)
+    simple_graph = _simplify_graph(graph, scale)
     if not simple_graph:
         return Decimal(0), []
 
@@ -153,9 +143,6 @@ def find_longest_path(graph: Graph) -> tuple[Decimal, list[int]]:
         if candidate_distance > best_distance:
             best_distance = candidate_distance
             best_path = list(candidate_path)
-
-    for cycle_distance, cycle_path in two_station_cycles:
-        update_best(cycle_distance, cycle_path)
 
     # 各辺は両端の2駅に1回ずつ接する。0.5 の除算を省くため上界をすべて2倍の整数で保持する
     max_edge: dict[int, int] = {}
@@ -193,7 +180,7 @@ def find_longest_path(graph: Graph) -> tuple[Decimal, list[int]]:
             pushed = False
             for next_node, weight in neighbor_iter:
                 if next_node == start_node:
-                    # 単純グラフでは1辺進んだ直後の折り返し（len(path) == 2）だけ辺重複になる
+                    # 2駅間往復（1 -> 2 -> 1）は不可のため、3駅以上を経由した閉路のみ評価する
                     if len(path) >= 3:
                         cycle_distance = current_distance + weight
                         if cycle_distance > best_distance:

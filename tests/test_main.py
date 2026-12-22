@@ -31,8 +31,8 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> Decimal:
 
     is_cycle = path[0] == path[-1]
     if is_cycle:
-        if len(path) < 3:
-            raise AssertionError(f"Cycle must traverse at least 2 edges, got {path}")
+        if len(path) < 4:
+            raise AssertionError(f"Cycle must visit at least 3 stations, got {path}")
         visited_nodes = path[:-1]
     else:
         visited_nodes = path
@@ -40,22 +40,23 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> Decimal:
     if len(set(visited_nodes)) != len(visited_nodes):
         raise AssertionError(f"Path visits the same station twice: {path}")
 
-    # 出力に辺IDは含まれないため、無向ペアごとの未使用重みを昇順で保持し最大重みから消費する
-    available_weights: dict[tuple[int, int], list[Decimal]] = {}
+    # 3駅以上の閉路および非閉路では同じ無向ペアを最大1回しか通らないため、各ペアの最大重みで検証する
+    max_edge_weight: dict[tuple[int, int], Decimal] = {}
     for start_id, end_id, distance in valid_edges:
         pair = (start_id, end_id) if start_id < end_id else (end_id, start_id)
-        available_weights.setdefault(pair, []).append(distance)
-    for weights in available_weights.values():
-        weights.sort()
+        if pair not in max_edge_weight or distance > max_edge_weight[pair]:
+            max_edge_weight[pair] = distance
 
+    used_pairs: set[tuple[int, int]] = set()
     total_distance = Decimal(0)
     for u, v in zip(path, path[1:]):
         pair = (u, v) if u < v else (v, u)
-        weights = available_weights.get(pair)
-        if not weights:
-            raise AssertionError(f"Missing or already-used edge between {u} and {v} in {path}")
-        # 同じ無向ペアを2回通るのは2駅往復の閉路のときだけなので、未使用の最大重みを選んでよい
-        total_distance += weights.pop()
+        if pair not in max_edge_weight:
+            raise AssertionError(f"Missing edge between {u} and {v} in {path}")
+        if pair in used_pairs:
+            raise AssertionError(f"Edge pair ({u}, {v}) used twice in {path}")
+        used_pairs.add(pair)
+        total_distance += max_edge_weight[pair]
 
     return total_distance
 
@@ -94,7 +95,8 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[Decimal, list[int]]
                 continue
 
             if next_node == start_node:
-                update_best(current_distance + weight, path + [start_node])
+                if len(path) >= 3:
+                    update_best(current_distance + weight, path + [start_node])
                 continue
 
             if next_node in visited:
@@ -270,16 +272,16 @@ class TestLongestPath(unittest.TestCase):
                 False,
             ),
             (
-                "parallel_two_station_cycle",
+                "parallel_edges_no_two_station_cycle",
                 [
                     (1, 2, Decimal("1")),
                     (1, 2, Decimal("5")),
                     (1, 2, Decimal("4")),
                     (2, 3, Decimal("2")),
                 ],
-                Decimal("9"),
+                Decimal("7"),
                 3,
-                True,
+                False,
             ),
             (
                 "open_path_beats_cycle",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 import platform
 import random
@@ -15,16 +16,21 @@ import main
 SAMPLE_FILE = PROJECT_ROOT / "tests" / "data" / "sample.txt"
 
 
+def _random_weight(rng: random.Random) -> Decimal:
+    """既存の固定シード比較と一致するよう、小数第2位までの距離を Decimal で生成する。"""
+    return Decimal(str(round(rng.uniform(1.0, 20.0), 2)))
+
+
 def make_sparse_railway(node_count: int, extra_edges: int, seed: int) -> list[main.Edge]:
     """全域木にバイパス路線を追加し、鉄道路線網に近い疎グラフを生成する。"""
     rng = random.Random(seed)
     edges: list[main.Edge] = []
     for node in range(2, node_count + 1):
         parent = rng.randint(1, node - 1)
-        edges.append((parent, node, round(rng.uniform(1.0, 20.0), 2)))
+        edges.append((parent, node, _random_weight(rng)))
     for _ in range(extra_edges):
         u, v = rng.sample(range(1, node_count + 1), 2)
-        edges.append((u, v, round(rng.uniform(1.0, 20.0), 2)))
+        edges.append((u, v, _random_weight(rng)))
     return edges
 
 
@@ -36,9 +42,9 @@ def make_grid(rows: int, cols: int, seed: int) -> list[main.Edge]:
         for col in range(cols):
             node = row * cols + col + 1
             if col + 1 < cols:
-                edges.append((node, node + 1, round(rng.uniform(1.0, 20.0), 2)))
+                edges.append((node, node + 1, _random_weight(rng)))
             if row + 1 < rows:
-                edges.append((node, node + cols, round(rng.uniform(1.0, 20.0), 2)))
+                edges.append((node, node + cols, _random_weight(rng)))
     return edges
 
 
@@ -49,7 +55,7 @@ def make_dense_graph(node_count: int, edge_prob: float, seed: int) -> list[main.
     for u in range(1, node_count + 1):
         for v in range(u + 1, node_count + 1):
             if rng.random() < edge_prob:
-                edges.append((u, v, round(rng.uniform(1.0, 20.0), 2)))
+                edges.append((u, v, _random_weight(rng)))
     return edges
 
 
@@ -60,10 +66,10 @@ def make_parallel_heavy(node_count: int, copies: int, seed: int) -> list[main.Ed
     for u in range(1, node_count + 1):
         v = (u % node_count) + 1
         for _ in range(copies):
-            edges.append((u, v, round(rng.uniform(1.0, 20.0), 2)))
+            edges.append((u, v, _random_weight(rng)))
     for u in range(1, node_count // 2 + 1):
         for _ in range(copies):
-            edges.append((u, u + node_count // 2, round(rng.uniform(1.0, 20.0), 2)))
+            edges.append((u, u + node_count // 2, _random_weight(rng)))
     return edges
 
 
@@ -73,7 +79,7 @@ def make_subdivided_grid(rows: int, cols: int, intermediate_nodes: int, seed: in
     edges: list[main.Edge] = []
     next_station_id = rows * cols + 1
     for start_id, end_id, total_weight in base_edges:
-        segment_weight = round(total_weight / (intermediate_nodes + 1), 2)
+        segment_weight = round(total_weight / Decimal(intermediate_nodes + 1), 2)
         prev_id = start_id
         for _ in range(intermediate_nodes):
             edges.append((prev_id, next_station_id, segment_weight))
@@ -93,7 +99,7 @@ def build_benchmark_cases() -> list[tuple[str, list[main.Edge]]]:
         ("dense_10", make_dense_graph(node_count=10, edge_prob=0.75, seed=3)),
         ("parallel_8_x3", make_parallel_heavy(node_count=8, copies=3, seed=4)),
         ("subdivided_4x4_m2", make_subdivided_grid(rows=4, cols=4, intermediate_nodes=2, seed=5)),
-        ("chain_1200", [(i, i + 1, 1.0) for i in range(1, 1200)]),
+        ("chain_1200", [(i, i + 1, Decimal("1")) for i in range(1, 1200)]),
     ]
 
 
