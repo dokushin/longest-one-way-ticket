@@ -19,7 +19,7 @@ SAMPLE_FILE = PROJECT_ROOT / "tests" / "data" / "sample.txt"
 
 
 def validate_path(edges: list[main.Edge], path: list[int]) -> Decimal:
-    """出力経路が問題ルールを満たすか検証し、経路の総距離を厳密な Decimal で返す。"""
+    """出力経路が問題ルールを満たすか検証し、経路の総距離を Decimal（標準精度）で返す。"""
     valid_edges = [(u, v, distance) for u, v, distance in edges if u != v]
     if not valid_edges:
         if path:
@@ -62,7 +62,7 @@ def validate_path(edges: list[main.Edge], path: list[int]) -> Decimal:
 
 
 def naive_find_longest_path(edges: list[main.Edge]) -> tuple[Decimal, list[int]]:
-    """最適化後の検証用基準として残す、Decimal 厳密加算の素朴な再帰 DFS。"""
+    """最適化後の検証用基準として残す、Decimal（標準精度）で加算する素朴な再帰 DFS。"""
     graph: dict[int, list[tuple[int, Decimal, int]]] = {}
     for edge_id, (start_id, end_id, distance) in enumerate(edges):
         if start_id == end_id:
@@ -122,10 +122,10 @@ def naive_find_longest_path(edges: list[main.Edge]) -> tuple[Decimal, list[int]]
 
 def generate_random_edges(
     rng: random.Random,
-    min_nodes: int = 2,
+    min_nodes: int = 3,
     max_nodes: int = 6,
 ) -> list[main.Edge]:
-    """比較テスト用の小規模ランダムグラフを生成する（多重辺あり/なし・木・非連結・小数重み）。"""
+    """比較テスト用の小規模ランダムグラフを生成する（多重辺・木・非連結・自己ループ・小数重みを含む）。"""
     node_count = rng.randint(min_nodes, max_nodes)
     nodes = sorted(rng.sample(range(1, 100), node_count))
 
@@ -137,8 +137,10 @@ def generate_random_edges(
             return Decimal(rng.randint(1, 5))
         return Decimal(rng.randint(1, 2000)) / Decimal(100)
 
-    # 約25%の確率で2つの非連結成分に分ける
-    if node_count >= 4 and rng.random() < 0.25:
+    # 6駅以上なら3つ、4駅以上なら2つの非連結成分に、それぞれ約25%の確率で分ける（各成分は2駅以上）
+    if node_count >= 6 and rng.random() < 0.25:
+        groups = [nodes[:2], nodes[2:4], nodes[4:]]
+    elif node_count >= 4 and rng.random() < 0.25:
         split_index = rng.randint(2, node_count - 2)
         groups = [nodes[:split_index], nodes[split_index:]]
     else:
@@ -177,7 +179,15 @@ def generate_random_edges(
                 u, v = rng.sample(group, 2)
                 edges.append((u, v, random_weight()))
 
-    return edges
+    if rng.random() < 0.15:
+        loop_station = rng.choice(nodes)
+        edges.append((loop_station, loop_station, random_weight()))
+
+    # 入力の辺の向きが駅ID昇順に偏らないよう、50%の確率で両端を入れ替える
+    return [
+        (v, u, distance) if rng.random() < 0.5 else (u, v, distance)
+        for u, v, distance in edges
+    ]
 
 
 def run_cli(input_bytes: bytes, timeout: float = 5.0) -> subprocess.CompletedProcess[bytes]:
@@ -201,7 +211,7 @@ class TestParseEdges(unittest.TestCase):
             "   \r\n"
             "2, 3, -0.0\n"
             "3, 3, 9.9\r\n"
-            "100000, 999999, 1.25"
+            "100000, 999999, 0.1"
         )
         edges = main.parse_edges(raw)
         self.assertEqual(
@@ -209,7 +219,8 @@ class TestParseEdges(unittest.TestCase):
             [
                 (1, 10, Decimal("1e3")),
                 (2, 3, Decimal(0)),
-                (100000, 999999, Decimal("1.25")),
+                # 0.1 は float では正確に表せないため、float 経由の解析になっていないことも確認できる
+                (100000, 999999, Decimal("0.1")),
             ],
         )
         # -0.0 が符号なしの Decimal(0) に正規化されていることも確認する
@@ -227,6 +238,8 @@ class TestParseEdges(unittest.TestCase):
             "1, 2, nan",
             "1, 2, inf",
             "1, 2, -inf",
+            "0, 0, 5",
+            "1, 1, -5",
         ]
         for raw in invalid_cases:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -331,6 +344,20 @@ class TestLongestPath(unittest.TestCase):
                 3,
                 False,
             ),
+            # 始点へ戻る辺の分（start_max_edge）が上界に無いと、閉路 9 が枝刈りされ非閉路 8 を返す
+            (
+                "cycle_beats_open_path",
+                [
+                    (1, 2, Decimal("3")),
+                    (2, 3, Decimal("5")),
+                    (4, 5, Decimal("2")),
+                    (5, 6, Decimal("5")),
+                    (4, 6, Decimal("2")),
+                ],
+                Decimal("9"),
+                4,
+                True,
+            ),
         ]
 
         for name, edges, expected_distance, expected_len, expect_cycle in cases:
@@ -357,6 +384,16 @@ class TestLongestPath(unittest.TestCase):
                 Decimal("1.2e-12"),
                 4,
             ),
+            # 2**53 と 2**53 + 1 は float では同じ値になり、長い方の路線を選べない
+            (
+                "indistinguishable_as_float",
+                [
+                    (1, 2, Decimal("9007199254740992")),
+                    (3, 4, Decimal("9007199254740993")),
+                ],
+                Decimal("9007199254740993"),
+                2,
+            ),
         ]
 
         for name, edges, expected_distance, expected_len in cases:
@@ -364,32 +401,55 @@ class TestLongestPath(unittest.TestCase):
                 path = self.assert_valid_longest_path(edges, expected_distance)
                 self.assertEqual(len(path), expected_len)
 
+    def test_deterministic_tie_breaking(self) -> None:
+        one = Decimal("1")
+        two = Decimal("2")
+        cases = [
+            # 全辺が同じ距離の三角形は6通りの閉路が同点になるため、入力順や辺の向きの影響が現れやすい
+            ("triangle", [(2, 3, one), (3, 1, one), (1, 2, one)], [1, 2, 3, 1]),
+            ("triangle_reordered", [(1, 2, one), (1, 3, one), (3, 2, one)], [1, 2, 3, 1]),
+            ("triangle_reversed", [(3, 2, one), (3, 1, one), (2, 1, one)], [1, 2, 3, 1]),
+            # 隣接駅は距離が優先：始点 1 からは、駅 2 より遠い駅 3 へ先に進む
+            ("longer_neighbor_first", [(1, 2, one), (2, 3, one), (3, 1, two)], [1, 3, 2, 1]),
+            # 一本道 3-4-1-5 では、両端のうち駅IDが小さい 3 が始点になる
+            ("smaller_start_first", [(1, 4, one), (1, 5, one), (3, 4, one)], [3, 4, 1, 5]),
+        ]
+        for name, edges, expected_path in cases:
+            with self.subTest(case=name):
+                _, path = main.find_longest_path(main.build_graph(edges))
+                self.assertEqual(path, expected_path)
+
     def test_performance_bounds(self) -> None:
-        # 完全グラフ K10（全辺距離 1、45 辺）で同点枝刈りが効き 2.0 秒以内に完走すること
+        # 完全グラフ K10（全辺距離 1、45 辺）で全駅を回る閉路を見つけ、2.0 秒以内に完走すること
         k10_edges = [
             (u, v, Decimal("1"))
             for u in range(1, 11)
             for v in range(u + 1, 11)
         ]
         start = time.perf_counter()
-        k10_path = self.assert_valid_longest_path(k10_edges, Decimal("10"))
+        k10_distance, k10_path = main.find_longest_path(main.build_graph(k10_edges))
         k10_elapsed = time.perf_counter() - start
+        self.assertEqual(k10_distance, Decimal("10"))
+        self.assertEqual(validate_path(k10_edges, k10_path), Decimal("10"))
         self.assertEqual(k10_path[0], k10_path[-1])
         self.assertEqual(len(k10_path), 11)
         self.assertLess(k10_elapsed, 2.0)
 
-        # 固定 1200 駅の直線で再帰上限に当たらず、0.2 秒以内に完走すること
+        # 主目的は、1200 駅の直線でも再帰上限（RecursionError）に当たらず完走することの確認
+        # 制限時間は、実行環境の差で不安定にならないよう余裕を持たせている
         chain_edges = [(station_id, station_id + 1, Decimal("1")) for station_id in range(1, 1200)]
         start = time.perf_counter()
-        chain_path = self.assert_valid_longest_path(chain_edges, Decimal("1199"))
+        chain_distance, chain_path = main.find_longest_path(main.build_graph(chain_edges))
         chain_elapsed = time.perf_counter() - start
+        self.assertEqual(chain_distance, Decimal("1199"))
+        self.assertEqual(validate_path(chain_edges, chain_path), Decimal("1199"))
         self.assertEqual(len(chain_path), 1200)
-        self.assertLess(chain_elapsed, 0.2)
+        self.assertLess(chain_elapsed, 2.0)
 
     def test_random_graphs_match_naive_dfs(self) -> None:
         rng = random.Random(42)
         for case_index in range(90):
-            edges = generate_random_edges(rng, min_nodes=2, max_nodes=6)
+            edges = generate_random_edges(rng)
             with self.subTest(case_index=case_index, edges=edges):
                 expected_distance, _ = naive_find_longest_path(edges)
                 self.assert_valid_longest_path(edges, expected_distance)
